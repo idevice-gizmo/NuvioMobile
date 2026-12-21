@@ -1,0 +1,94 @@
+name: iOS Screen Off
+on: workflow_dispatch
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 120
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.1.app/Contents/Developer
+      IOS_CONFIGURATION: Debug
+      NUVIO_GRADLE_JVMARGS: -Xmx5g -XX:MaxMetaspaceSize=768M
+      NUVIO_KOTLIN_NATIVE_JVMARGS: -Xmx4608M
+    steps:
+      - run: |
+          git clone https://github.com/Elderflowa/NuvioMobile.git .
+          git checkout 9b53669b234244b70bcc29b5b0881c2ea13bd155
+          : > local.properties
+          mkdir -p ~/.gradle
+          echo "org.gradle.jvmargs=-Xmx5g" >> ~/.gradle/gradle.properties
+          echo "kotlin.daemon.jvmargs=-Xmx1g" >> ~/.gradle/gradle.properties
+          echo "org.gradle.workers.max=2" >> ~/.gradle/gradle.properties
+      - name: Add screen off
+        run: |
+          cat >> iosApp/iosApp/Player/ExternalDisplay.swift <<'EOF'
+
+          final class ScreenOff: NSObject {
+              static let shared = ScreenOff()
+              private var button: UIButton?
+              private var cover: UIButton?
+              private var brightness: CGFloat = 0.5
+
+              func show(in window: UIWindow?) {
+                  guard let window, button == nil else { return }
+                  let b = UIButton(type: .system)
+                  b.setTitle("Screen Off", for: .normal)
+                  b.tintColor = .white
+                  b.backgroundColor = UIColor.darkGray.withAlphaComponent(0.85)
+                  b.layer.cornerRadius = 18
+                  b.frame = CGRect(x: window.bounds.midX - 60, y: window.safeAreaInsets.top + 70, width: 120, height: 36)
+                  b.autoresizingMask = [.flexibleLeftMargin, .flexibleRightMargin]
+                  b.addTarget(self, action: #selector(sleep), for: .touchUpInside)
+                  window.addSubview(b)
+                  button = b
+                  NotificationCenter.default.addObserver(self, selector: #selector(wake), name: UIApplication.willResignActiveNotification, object: nil)
+              }
+
+              @objc private func sleep() {
+                  guard let window = button?.window, cover == nil else { return }
+                  brightness = window.screen.brightness
+                  let c = UIButton(frame: window.bounds)
+                  c.backgroundColor = .black
+                  c.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+                  c.addTarget(self, action: #selector(wake), for: .touchUpInside)
+                  window.addSubview(c)
+                  cover = c
+                  window.screen.brightness = 0
+                  UIApplication.shared.isIdleTimerDisabled = true
+              }
+
+              @objc private func wake() {
+                  guard let c = cover else { return }
+                  c.window?.screen.brightness = brightness
+                  c.removeFromSuperview()
+                  cover = nil
+              }
+
+              func remove() {
+                  wake()
+                  button?.removeFromSuperview()
+                  button = nil
+                  NotificationCenter.default.removeObserver(self)
+              }
+          }
+          EOF
+          python3 - <<'EOF'
+          p = "iosApp/iosApp/Player/MPVPlayerBridge.swift"
+          s = open(p).read()
+          for old, new in [
+              ('showPlayerToast("Playing on external display")', 'ScreenOff.shared.show(in: view.window)'),
+              ('showPlayerToast("Back on this device")', 'ScreenOff.shared.remove()'),
+          ]:
+              assert s.count(old) == 1, old
+              s = s.replace(old, old + "; " + new)
+          open(p, "w").write(s)
+          EOF
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 17
+      - run: ./scripts/prepare-ios-dependencies.sh
+      - run: ./scripts/build-ios-ipa.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Nuvio-ScreenOff
+          path: build/ios-ipa/*.ipa
